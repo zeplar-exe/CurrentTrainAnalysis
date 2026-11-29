@@ -328,6 +328,17 @@ def setup_inverse(dataset, subject, raw_baseline, ad_hoc_resting=False, info=Non
     fs_dir = mne.datasets.fetch_fsaverage(verbose=True)
 
     src = fs_dir / "bem" / "fsaverage-ico-3-src.fif"
+    if not src.exists():
+        subjects_dir = fs_dir.parent
+        generated_src = mne.setup_source_space(
+            subject="fsaverage",
+            spacing="ico3",
+            subjects_dir=subjects_dir,
+            add_dist=False,
+            verbose=True,
+        )
+        mne.write_source_spaces(src, generated_src, overwrite=True)
+
     bem = fs_dir / "bem" / "fsaverage-5120-5120-5120-bem-sol.fif"
     
     if save_file.exists():
@@ -369,10 +380,12 @@ def compute_gain(prepared_inv: InverseOperator, raw: mne.io.Raw | mne.io.RawArra
 
     if use_epochs:
         for annotation in raw.annotations:
-            group = annotation["description"].item().strip()
+            group = str(annotation["description"]).strip()
             if group not in grouped_annotations:
                 grouped_annotations[group] = []
-            grouped_annotations[group].append((annotation["onset"].item(), annotation["onset"].item() + annotation["duration"].item()))
+            onset = float(annotation["onset"])
+            duration = float(annotation["duration"])
+            grouped_annotations[group].append((onset, onset + duration))
     else:
         grouped_annotations[""] = [(0, raw.times[-1])]
     
@@ -500,7 +513,14 @@ if __name__ == "__main__":
                 target_records = subject_active_files[:20]
                 for record_index, record in enumerate(target_records):
                     raw_active, _ = read_subject_record(dataset, record)
-                    raw_active.annotations.description = np.array([spec["event_ids"][int(a["description"].item().strip())] for a in raw_active.annotations])
+                    mapped_descriptions = []
+                    for description in raw_active.annotations.description:
+                        label = str(description).strip()
+                        if label.lstrip("+-").isdigit():
+                            mapped_descriptions.append(spec["event_ids"].get(int(label), label))
+                        else:
+                            mapped_descriptions.append(label)
+                    raw_active.annotations.description = np.array(mapped_descriptions, dtype=str)
 
                     sfreq = raw_active.info["sfreq"]
 
