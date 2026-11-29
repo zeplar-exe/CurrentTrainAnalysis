@@ -249,15 +249,18 @@ def fix_raw(dataset, raw):
     if dataset == "eegbci":
         def _normalize_eegbci_name(ch_name: str) -> str:
             cleaned = ch_name.rstrip('.')
-            match = re.match(r"^([A-Za-z]+)([0-9]+|z)?$", cleaned)
+            # Split terminal numeric or z-suffix so montage names match MNE conventions.
+            match = re.match(r"^([A-Za-z]*?)([0-9]+|[Zz])?$", cleaned)
             if not match:
                 return cleaned
 
             prefix, suffix = match.groups()
             prefix = prefix.upper()
+            if prefix == "FP":
+                prefix = "Fp"
             if suffix is None:
                 return prefix
-            if suffix == "z":
+            if suffix.lower() == "z":
                 return f"{prefix}z"
             return f"{prefix}{suffix}"
 
