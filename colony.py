@@ -1,4 +1,5 @@
 from collections import defaultdict
+import re
 
 from mne.minimum_norm import prepare_inverse_operator, apply_inverse_raw, apply_inverse_epochs, write_inverse_operator, read_inverse_operator, make_inverse_operator
 import mne
@@ -246,7 +247,21 @@ def load_subject(dataset, subject):
     
 def fix_raw(dataset, raw):
     if dataset == "eegbci":
-        mapping = {name: name.rstrip('.') for name in raw.ch_names}
+        def _normalize_eegbci_name(ch_name: str) -> str:
+            cleaned = ch_name.rstrip('.')
+            match = re.match(r"^([A-Za-z]+)([0-9]+|z)?$", cleaned)
+            if not match:
+                return cleaned
+
+            prefix, suffix = match.groups()
+            prefix = prefix.upper()
+            if suffix is None:
+                return prefix
+            if suffix == "z":
+                return f"{prefix}z"
+            return f"{prefix}{suffix}"
+
+        mapping = {name: _normalize_eegbci_name(name) for name in raw.ch_names}
         raw.rename_channels(mapping)
         raw.set_montage('standard_1005')
         raw.set_eeg_reference(projection=True)
