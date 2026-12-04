@@ -480,7 +480,7 @@ def compute_gain(prepared_inv: InverseOperator, raw: mne.io.Raw | mne.io.RawArra
 
 if __name__ == "__main__":
     with Live(Panel("Initializing...", expand=False), auto_refresh=True) as live:
-        target_datasets = ["grasplift"]
+        target_datasets = ["eegbci"]
         for dataset_index, dataset in enumerate(target_datasets):
             spec = get_dataset_spec(dataset)
             target_subjects = spec["subjects"]
