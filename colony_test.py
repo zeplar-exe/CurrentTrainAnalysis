@@ -54,6 +54,7 @@ raw_cache = {}
 
 TARGET_LEN = 256
 BATCH_SIZE = 32
+eval_results = []
 
 
 def preprocess_sample(sample, mean, std, weights=None, target_len=TARGET_LEN):
@@ -65,6 +66,12 @@ def preprocess_sample(sample, mean, std, weights=None, target_len=TARGET_LEN):
     if weights is not None:
         out = out * weights[:, None]
     return out
+
+
+def model_meta(use_l2, weight_mode):
+    code = f"{'L2' if use_l2 else 'NL2'}-{'NW' if weight_mode == 'none' else 'CW' if weight_mode == 'colony' else 'BW'}"
+    name = f"BasicCNN | {'L2' if use_l2 else 'No L2'} | {'No weights' if weight_mode == 'none' else 'Colony weights' if weight_mode == 'colony' else 'Binary colony weights'}"
+    return code, name
 
 def read_raw(path):
     if path in raw_cache:
@@ -223,12 +230,20 @@ for colony_root, data_paths in zip(root_paths, target_data):
     binary_colony_weights = np.array([1 if w > 0 else 0 for w in colony_weights])
     
     criterion = nn.CrossEntropyLoss()
-    optimizer_reg = Adam(model.parameters(), lr=0.001)
-    optimizer_l2 = Adam(model.parameters(), lr=0.001, weight_decay=1e-4) # weight_decay for L2
-    
-    for optimizer, weights in [(optimizer_reg, None), (optimizer_reg, colony_weights), (optimizer_reg, binary_colony_weights), (optimizer_l2, None), (optimizer_l2, colony_weights), (optimizer_l2, binary_colony_weights)]:
-        print(f"Training with optimizer with {'L2' if optimizer is optimizer_l2 else 'no L2'} and weights: {'colony' if weights is colony_weights else 'binary colony' if weights is binary_colony_weights else 'none'}")
+    variants = [
+        (False, "none", None),
+        (False, "colony", colony_weights),
+        (False, "binary", binary_colony_weights),
+        (True, "none", None),
+        (True, "colony", colony_weights),
+        (True, "binary", binary_colony_weights),
+    ]
+
+    for use_l2, weight_mode, weights in variants:
+        model_code, model_name = model_meta(use_l2, weight_mode)
+        print(f"Training {model_code}: {model_name}")
         model = BasicCNN().to(device)
+        optimizer = Adam(model.parameters(), lr=0.001, weight_decay=1e-4 if use_l2 else 0.0)
 
         for epoch in range(80):
             tot_loss = 0.0
@@ -283,6 +298,13 @@ for colony_root, data_paths in zip(root_paths, target_data):
         prec_macro = precision_score(y_true, y_pred, average='macro', zero_division=0)
         print(f"\tFinal Accuracy: {acc:.4f}")
         print(f"\tFinal Precision (macro): {prec_macro:.4f}")
+        eval_results.append({
+            "colony_root": colony_root,
+            "model_code": model_code,
+            "model_name": model_name,
+            "accuracy": acc,
+            "precision_macro": prec_macro,
+        })
 
         cm = confusion_matrix(y_true, y_pred, labels=list(range(len(label_set))))
 
@@ -290,5 +312,25 @@ for colony_root, data_paths in zip(root_paths, target_data):
             confusion_matrix=cm,
             display_labels=label_set,
         ).plot(cmap="Blues", xticks_rotation=45)
+        plt.title(f"{model_code} | {model_name} | {colony_root}")
         plt.tight_layout()
         plt.show()
+
+print("\n=== Final Evaluation Summary (all runs) ===")
+for row in sorted(eval_results, key=lambda x: x["accuracy"], reverse=True):
+    print(
+        f"{row['model_code']} | {row['colony_root']} | "
+        f"acc={row['accuracy']:.4f} | prec_macro={row['precision_macro']:.4f} | {row['model_name']}"
+    )
+
+if eval_results:
+    import csv
+    out_csv = "colony_test_eval_summary.csv"
+    with open(out_csv, "w", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=["colony_root", "model_code", "model_name", "accuracy", "precision_macro"],
+        )
+        writer.writeheader()
+        writer.writerows(sorted(eval_results, key=lambda x: x["accuracy"], reverse=True))
+    print(f"Saved CSV summary to {out_csv}")
