@@ -11,6 +11,12 @@ import torch.nn.functional as F
 from torch.optim import Adam 
 import scipy
 import matplotlib.pyplot as plt
+from core import BANDS as CORE_BANDS
+from pathlib import Path
+import re
+from colony import setup_inverse
+from mne.minimum_norm import apply_inverse_raw
+from typing import Any, cast
 
 mne.set_log_level("error")
 
@@ -19,14 +25,14 @@ mne.set_log_level("error")
 # csp + lda baseline
 
 class BasicCNN(nn.Module):
-    def __init__(self):
+    def __init__(self, in_channels=64, n_classes=8):
         super().__init__()
-        self.c1 = nn.Conv1d(in_channels=64, out_channels=128, kernel_size=7, padding=3)
+        self.c1 = nn.Conv1d(in_channels=in_channels, out_channels=128, kernel_size=7, padding=3)
         self.b1 = nn.BatchNorm1d(128)
         self.c2 = nn.Conv1d(in_channels=128, out_channels=128, kernel_size=5, padding=2)
         self.b2 = nn.BatchNorm1d(128)
         self.pool = nn.AdaptiveAvgPool1d(1)
-        self.out = nn.Linear(128, 8)
+        self.out = nn.Linear(128, n_classes)
     
     def forward(self, x):
         x = F.relu(self.b1(self.c1(x)))
@@ -37,10 +43,10 @@ class BasicCNN(nn.Module):
         
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-files_s1 = mne.datasets.eegbci.load_data(subjects=[1], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
-files_s2 = mne.datasets.eegbci.load_data(subjects=[2], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
-files_s3 = mne.datasets.eegbci.load_data(subjects=[3], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
-files_s4 = mne.datasets.eegbci.load_data(subjects=[4], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+files_s1 = list(mne.datasets.eegbci.load_data(subjects=[1], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) or [])
+files_s2 = list(mne.datasets.eegbci.load_data(subjects=[2], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) or [])
+files_s3 = list(mne.datasets.eegbci.load_data(subjects=[3], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) or [])
+files_s4 = list(mne.datasets.eegbci.load_data(subjects=[4], runs=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) or [])
 
 RUN_LABELS = {
     **{r: {"T0": "rest", "T1": "left_fist", "T2": "right_fist"} for r in (3, 7, 11)},
@@ -51,10 +57,13 @@ RUN_LABELS = {
 label_set = ["left_fist", "right_fist", "imag_left_fist", "imag_right_fist", "both_fists", "both_feet", "imag_both_fists", "imag_both_feet"]
 
 raw_cache = {}
+inverse_cache = {}
 
 TARGET_LEN = 256
 BATCH_SIZE = 32
 eval_results = []
+SOURCE_MODE = "vol"  # one of: vol, csd, inverse
+TARGET_BANDS = ["alpha", "beta"]
 
 
 def preprocess_sample(sample, mean, std, weights=None, target_len=TARGET_LEN):
@@ -69,21 +78,62 @@ def preprocess_sample(sample, mean, std, weights=None, target_len=TARGET_LEN):
 
 
 def model_meta(use_l2, weight_mode):
-    code = f"{'L2' if use_l2 else 'NL2'}-{'NW' if weight_mode == 'none' else 'CW' if weight_mode == 'colony' else 'BW'}"
-    name = f"BasicCNN | {'L2' if use_l2 else 'No L2'} | {'No weights' if weight_mode == 'none' else 'Colony weights' if weight_mode == 'colony' else 'Binary colony weights'}"
+    source_tag = SOURCE_MODE.upper()
+    bands_tag = "+".join(b.upper() for b in TARGET_BANDS)
+    code = f"{source_tag}-{bands_tag}-{'L2' if use_l2 else 'NL2'}-{'NW' if weight_mode == 'none' else 'CW' if weight_mode == 'colony' else 'BW'}"
+    name = f"BasicCNN | {source_tag} | Bands={bands_tag} | {'L2' if use_l2 else 'No L2'} | {'No weights' if weight_mode == 'none' else 'Colony weights' if weight_mode == 'colony' else 'Binary colony weights'}"
     return code, name
+
+
+def band_stack(sample, sfreq):
+    band_views = []
+    for band_name in TARGET_BANDS:
+        band = CORE_BANDS[band_name]
+        high = min(band["high"], sfreq / 2.0 - 1)
+        band_views.append(
+            mne.filter.filter_data(
+                sample,
+                sfreq,
+                l_freq=band["low"],
+                h_freq=high,
+                fir_design='firwin',
+                verbose="error",
+            )
+        )
+    return np.concatenate(band_views, axis=0)
 
 def read_raw(path):
     if path in raw_cache:
         return raw_cache[path]
 
     raw = mne.io.read_raw_edf(path, verbose="error", preload=True)
+    mne.datasets.eegbci.standardize(raw)
+    raw.set_montage(mne.channels.make_standard_montage("standard_1005"), on_missing="ignore")
     run = int(str(path)[-6:-4])  # S001R03.edf -> 3
     raw.annotations.rename(RUN_LABELS[run])
     raw.annotations.delete(np.flatnonzero(raw.annotations.description == "rest"))
-    sfreq = raw.info["sfreq"]
     raw.notch_filter(freqs=60.0, fir_design='firwin', verbose="error")
-    raw.filter(l_freq=8, h_freq=40, fir_design='firwin', n_jobs=4, verbose="error")   
+    if SOURCE_MODE == "csd":
+        raw = mne.preprocessing.compute_current_source_density(raw, verbose="error")
+    elif SOURCE_MODE == "inverse":
+        match = re.search(r"(S\d{3})", str(path))
+        subject = match.group(1) if match else "S001"
+        if subject not in inverse_cache:
+            inverse_cache[subject] = setup_inverse("eegbci", subject, raw.copy(), root=Path("./inverse"))[0]
+        inv = inverse_cache[subject]
+        stc = apply_inverse_raw(raw, inv, lambda2=1.0 / 9.0, method="dSPM", verbose="error")
+        stc_data = stc.data
+        if stc_data is None:
+            raise RuntimeError("Inverse source estimate returned no data.")
+        info = mne.create_info(
+            ch_names=[f"v{i}" for i in range(stc_data.shape[0])],
+            sfreq=raw.info["sfreq"],
+            ch_types="misc",
+        )
+        inv_raw = mne.io.RawArray(stc_data.astype(np.float32, copy=False), info, verbose="error")
+        inv_raw.set_annotations(raw.annotations.copy())
+        raw = inv_raw
+    raw.filter(l_freq=1, h_freq=40, fir_design='firwin', n_jobs=4, verbose="error")
     #raw.filter(l_freq=0.1, h_freq=min(sfreq / 2.0 - 1, 100), fir_design='firwin', n_jobs=4, verbose="error")    
 
     #ica = mne.preprocessing.ICA(n_components=0.995, method='fastica', verbose="error")
@@ -176,16 +226,20 @@ for colony_root, data_paths in zip(root_paths, target_data):
     for file in data_paths:
         raw = read_raw(file)
         sfreq = raw.info["sfreq"]
+        annotations = raw.annotations
+        if annotations is None:
+            continue
         
         base_phase = None
-        
-        for ann in raw.annotations:
-            onset = ann["onset"]
-            duration = ann["duration"]
-            event = ann["description"]
+        onsets = np.asarray(cast(Any, annotations.onset), dtype=np.float64)
+        durations = np.asarray(cast(Any, annotations.duration), dtype=np.float64)
+        descriptions = [str(x) for x in cast(Any, annotations.description)]
+
+        for onset, duration, event in zip(onsets, durations, descriptions):
             
             imin, imax = raw.time_as_index([onset, min(onset + duration, raw.times[-1])])
             cropped, times = raw[:, imin:imax]
+            cropped = band_stack(cropped, sfreq)
             #analytic = np.abs(scipy.signal.hilbert(cropped))
             #if base_phase is None:
             #    base_phase = np.angle(analytic)
@@ -221,12 +275,19 @@ for colony_root, data_paths in zip(root_paths, target_data):
     channel_std[channel_std < 1e-6] = 1.0
     
     template_channels = next(iter(raw_cache.values())).ch_names if raw_cache else None
-    colony_weights = load_precomputed_colony_weights(
-        n_features=train_padded.shape[0],
-        root=colony_root,
-        feature_names=template_channels,
-        source="vol",
-    )
+    channels_per_band = train_padded.shape[1] // max(len(TARGET_BANDS), 1)
+    band_weights = []
+    for band_name in TARGET_BANDS:
+        band_weights.append(
+            load_precomputed_colony_weights(
+                n_features=channels_per_band,
+                root=colony_root,
+                feature_names=template_channels,
+                source=SOURCE_MODE,
+                band=band_name,
+            )
+        )
+    colony_weights = np.concatenate(band_weights, axis=0)
     binary_colony_weights = np.array([1 if w > 0 else 0 for w in colony_weights])
     
     criterion = nn.CrossEntropyLoss()
@@ -242,7 +303,7 @@ for colony_root, data_paths in zip(root_paths, target_data):
     for use_l2, weight_mode, weights in variants:
         model_code, model_name = model_meta(use_l2, weight_mode)
         print(f"Training {model_code}: {model_name}")
-        model = BasicCNN().to(device)
+        model = BasicCNN(in_channels=train_padded.shape[1], n_classes=len(label_set)).to(device)
         optimizer = Adam(model.parameters(), lr=0.001, weight_decay=1e-4 if use_l2 else 0.0)
 
         for epoch in range(80):
