@@ -166,8 +166,22 @@ def load_precomputed_colony_weights(
         root_path = None
 
     if root_path is not None:
-        pattern = f"**/{calc}/{source}/{band}/{mirror}/*.csv"
-        for csv_path in root_path.glob(pattern):
+        # Support both layouts:
+        # - Subject colonies: <root>/<calc>/<source>/<band>/<mirror>/<event>.csv
+        # - Coalesced:       <root>/<source>/<band>/<event>/<calc>.csv
+        csv_paths = []
+        subject_dir = root_path / calc / source / band / mirror
+        if subject_dir.exists():
+            csv_paths.extend(sorted(subject_dir.glob("*.csv")))
+
+        coalesce_dir = root_path / source / band
+        if coalesce_dir.exists():
+            for event_dir in sorted(p for p in coalesce_dir.iterdir() if p.is_dir()):
+                csv_path = event_dir / f"{calc}.csv"
+                if csv_path.exists():
+                    csv_paths.append(csv_path)
+
+        for csv_path in csv_paths:
             with open(csv_path, "r") as f:
                 lines = f.read().splitlines()[1:]
             for row_idx, line in enumerate(lines):
