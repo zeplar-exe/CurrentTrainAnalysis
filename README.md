@@ -1,7 +1,5 @@
 Note: I am not a scientific writer (yet). This is merely an attempt to have a written record of this project/experiment in the form of an academic paper.
 
-## Abstract
-
 ## Introduction
 
 EEG signal processing is central to decoding and interpreting the human brain for developing BCIs (brain-computer interfaces), identifying seizures, differentiating brain states, and guiding neuromodulation applications, among other use cases. Using non-invasive external electrodes, EEG can be collected continuously with ever-increasing comfort for the bearer. The resulting time series data in its raw form various in direct usefulness, conflating target signals, environmental noise, bodily noise (EMG, EOG), and transmission noise at the hardware level. In most applications, signal processing and feature extraction are used to turn these time series into usable features for prediction models, especially for purposed BCIs.
