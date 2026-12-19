@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 from core import BANDS as CORE_BANDS
 from pathlib import Path
 import re
-from colony import setup_inverse
+from colony import MULTICOLONY_STEP, setup_inverse
 from mne.minimum_norm import apply_inverse_raw
 from typing import Any, cast
 
@@ -61,6 +61,7 @@ inverse_cache = {}
 
 TARGET_LEN = 256
 BATCH_SIZE = 32
+COLONY_WEIGHT_WIDTH = 0.05  # seconds; apply one active colony weight vector per 50 ms chunk
 eval_results = []
 SOURCE_MODE = "vol"  # one of: vol, csd, inverse
 TARGET_BANDS = ["alpha", "beta"]
@@ -73,15 +74,26 @@ def preprocess_sample(sample, mean, std, weights=None, target_len=TARGET_LEN):
     out[:, :length] = sample[:, :length].astype(np.float32, copy=False)
     out = (out - mean[:, None]) / std[:, None]
     if weights is not None:
-        out = out * weights[:, None]
+        if weights.ndim == 1:
+            out *= weights[:, None]
+        else:
+            sfreq = 160.0  # EEGBCI sampling rate
+            width_samples = max(1, int(round(COLONY_WEIGHT_WIDTH * sfreq)))
+            for start in range(0, target_len, width_samples):
+                end = min(start + width_samples, target_len)
+                center_time = ((start + end) / 2) / sfreq
+                stage_idx = min(int(center_time / MULTICOLONY_STEP), weights.shape[1] - 1)
+                out[:, start:end] *= weights[:, stage_idx, None]
     return out
 
 
 def model_meta(use_l2, weight_mode):
     source_tag = SOURCE_MODE.upper()
     bands_tag = "+".join(b.upper() for b in TARGET_BANDS)
-    code = f"{source_tag}-{bands_tag}-{'L2' if use_l2 else 'NL2'}-{'NW' if weight_mode == 'none' else 'CW' if weight_mode == 'colony' else 'BW'}"
-    name = f"BasicCNN | {source_tag} | Bands={bands_tag} | {'L2' if use_l2 else 'No L2'} | {'No weights' if weight_mode == 'none' else 'Colony weights' if weight_mode == 'colony' else 'Binary colony weights'}"
+    weight_tag = {"none": "NW", "colony": "CW", "binary": "BW", "multicolony": "MCW"}[weight_mode]
+    weight_name = {"none": "No weights", "colony": "Colony weights", "binary": "Binary colony weights", "multicolony": "Multicolony weights (50 ms)"}[weight_mode]
+    code = f"{source_tag}-{bands_tag}-{'L2' if use_l2 else 'NL2'}-{weight_tag}"
+    name = f"BasicCNN | {source_tag} | Bands={bands_tag} | {'L2' if use_l2 else 'No L2'} | {weight_name}"
     return code, name
 
 
@@ -216,6 +228,81 @@ def load_precomputed_colony_weights(
     weights = np.where(weights >= top_25, weights, 0.0)
     return weights
 
+
+def load_precomputed_multicolony_weights(
+    n_features,
+    root,
+    feature_names=None,
+    calc="pos",
+    source="vol",
+    band="alpha",
+    mirror="regular",
+):
+    """Load one feature-weight vector per stored MultiColony stage."""
+    from pathlib import Path
+
+    def _norm(name):
+        return str(name).strip().rstrip(".").replace("-", "").upper()
+
+    acc_by_name = defaultdict(lambda: defaultdict(list))
+    acc_by_index = defaultdict(lambda: defaultdict(list))
+    root_path = Path(root)
+    csv_paths = []
+    subject_dir = root_path / calc / source / band / mirror
+    if subject_dir.exists():
+        csv_paths.extend(sorted(subject_dir.glob("*.csv")))
+
+    coalesce_dir = root_path / source / band
+    if coalesce_dir.exists():
+        for event_dir in sorted(p for p in coalesce_dir.iterdir() if p.is_dir()):
+            csv_path = event_dir / f"{calc}.csv"
+            if csv_path.exists():
+                csv_paths.append(csv_path)
+
+    for csv_path in csv_paths:
+        with open(csv_path, "r") as f:
+            lines = f.read().splitlines()[1:]
+        for row_idx, line in enumerate(lines):
+            parts = line.split(",")
+            value_start = 4 if source == "inverse" else 1
+            try:
+                vals = [float(v) for v in parts[value_start:]]
+            except ValueError:
+                continue
+            if source != "inverse" and parts:
+                key = _norm(parts[0])
+                for stage_idx, value in enumerate(vals):
+                    acc_by_name[key][stage_idx].append(value)
+            for stage_idx, value in enumerate(vals):
+                acc_by_index[row_idx][stage_idx].append(value)
+
+    max_stages = 1 + max(
+        (stage_idx for by_stage in acc_by_index.values() for stage_idx in by_stage),
+        default=0,
+    )
+    stage_weights = np.zeros((n_features, max_stages), dtype=np.float32)
+    for feature_idx in range(n_features):
+        stages = None
+        if source != "inverse" and feature_names is not None and feature_idx < len(feature_names):
+            stages = acc_by_name.get(_norm(feature_names[feature_idx]))
+        if not stages:
+            stages = acc_by_index.get(feature_idx, {})
+        for stage_idx, values in stages.items():
+            if stage_idx < max_stages and values:
+                stage_weights[feature_idx, stage_idx] = float(np.mean(values))
+
+    # Normalize and retain the strongest quarter of features independently at each stage.
+    for stage_idx in range(max_stages):
+        weights = stage_weights[:, stage_idx]
+        weights -= weights.min()
+        max_weight = weights.max()
+        if max_weight <= 0:
+            continue
+        weights /= max_weight
+        threshold = np.quantile(weights, 0.75)
+        stage_weights[:, stage_idx] = np.where(weights >= threshold, weights, 0.0)
+    return stage_weights
+
 root_paths = [
     "colonies/eegbci/S001",
     "colonies/eegbci/S002",
@@ -301,7 +388,19 @@ for colony_root, data_paths in zip(root_paths, target_data):
                 band=band_name,
             )
         )
+    multicolony_band_weights = []
+    for band_name in TARGET_BANDS:
+        multicolony_band_weights.append(
+            load_precomputed_multicolony_weights(
+                n_features=channels_per_band,
+                root=colony_root,
+                feature_names=template_channels,
+                source=SOURCE_MODE,
+                band=band_name,
+            )
+        )
     colony_weights = np.concatenate(band_weights, axis=0)
+    multicolony_weights = np.concatenate(multicolony_band_weights, axis=0)
     binary_colony_weights = np.array([1 if w > 0 else 0 for w in colony_weights])
     
     criterion = nn.CrossEntropyLoss()
@@ -309,9 +408,11 @@ for colony_root, data_paths in zip(root_paths, target_data):
         (False, "none", None),
         (False, "colony", colony_weights),
         (False, "binary", binary_colony_weights),
+        (False, "multicolony", multicolony_weights),
         (True, "none", None),
         (True, "colony", colony_weights),
         (True, "binary", binary_colony_weights),
+        (True, "multicolony", multicolony_weights),
     ]
 
     for use_l2, weight_mode, weights in variants:
